@@ -1,0 +1,71 @@
+name: CI
+
+# Зачем этот workflow.
+#
+# В проекте есть тесты (vitest), проверка типов, линтер и сверка контракта с
+# API — но до 03.12.2026 всё это запускалось **только вручную**, а ручной шаг
+# «не забыть» не работает: именно так сюда попадают регрессии. Здесь те же
+# проверки, что разработчик делает руками, и в том же порядке, чтобы
+# «локально зелёно, в CI красно» не возникало.
+#
+# `build` намеренно не включён: сборку делает Vercel и ей нужны переменные
+# проекта (Supabase). CI проверяет то, что можно проверить без секретов.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Тесты, типы, линтер, контракт
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # В репозитории нет `.nvmrc`; 22 — та же версия, на которой гоняли
+          # локально (engines: node >= 20).
+          node-version: "22"
+          cache: npm
+
+      # `npm ci` — по lockfile: сборка должна быть повторяемой.
+      - name: Установка зависимостей
+        run: npm ci --no-audit --no-fund
+
+      # Тесты гоняются из корня (`turbo test` → `vitest run` в apps/web):
+      # именно так их запускает разработчик. Сейчас это 164 теста в 12 файлах.
+      - name: Тесты (vitest)
+        run: npm test
+
+      - name: Проверка типов
+        run: npm run typecheck
+
+      - name: Линтер
+        run: npm run lint
+
+      # Контракт с API. Проверка умеет читать схему из файла, поэтому
+      # запускать бэкенд в CI не нужно — достаточно скачать публичную схему
+      # (она отдаётся без авторизации). Сверяются путь+метод каждого вызова,
+      # query-параметры и поля тела: лишний параметр FastAPI молча игнорирует,
+      # лишнее поле при `extra="forbid"` даёт 422 — оба класса ловятся здесь.
+      - name: Скачать схему API
+        run: |
+          curl -fsS --retry 3 --max-time 30 \
+            https://tk-assistant-api-production.up.railway.app/openapi.json \
+            -o /tmp/openapi.json
+
+      - name: Проверка контракта с API
+        working-directory: apps/web
+        run: node scripts/check-contract.mjs /tmp/openapi.json
